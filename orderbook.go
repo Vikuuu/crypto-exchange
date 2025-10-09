@@ -29,6 +29,10 @@ func NewOrder(bid bool, size float64) *Order {
 	}
 }
 
+func (o *Order) IsFilled() bool {
+	return o.Size == 0
+}
+
 func (o *Order) String() string {
 	return fmt.Sprintf("[size: %.2f]", o.Size)
 }
@@ -74,6 +78,61 @@ func (l *Limit) DeleteOrder(o *Order) {
 	sort.Sort(l.Orders)
 }
 
+func (l *Limit) Fill(o *Order) []Match {
+	var (
+		matches        []Match
+		ordersToDelete []*Order
+	)
+	for _, order := range l.Orders {
+		match := l.fillOrder(order, o)
+		matches = append(matches, match)
+
+		l.TotalVolume -= match.SizeFilled
+
+		if order.IsFilled() {
+			ordersToDelete = append(ordersToDelete, order)
+		}
+
+		if o.IsFilled() {
+			break
+		}
+	}
+
+	for _, order := range ordersToDelete {
+		l.DeleteOrder(order)
+	}
+
+	return matches
+}
+
+func (l *Limit) fillOrder(a, b *Order) Match {
+	var (
+		bid, ask   *Order
+		sizeFilled float64
+	)
+
+	if a.Bid {
+		bid, ask = a, b
+	} else {
+		bid, ask = b, a
+	}
+
+	if a.Size > b.Size {
+		a.Size -= b.Size
+		sizeFilled = b.Size
+		b.Size = 0
+	} else {
+		b.Size -= a.Size
+		sizeFilled = a.Size
+		a.Size = 0
+	}
+
+	return Match{
+		Bid: bid, Ask: ask,
+		SizeFilled: sizeFilled, Price: l.Price,
+	}
+}
+
 type Limits []*Limit
 
 type ByBestAsk struct{ Limits }
@@ -93,8 +152,8 @@ func (b ByBestBid) Swap(i, j int) { b.Limits[i], b.Limits[j] = b.Limits[j], b.Li
 func (b ByBestBid) Less(i, j int) bool { return b.Limits[i].Price > b.Limits[j].Price }
 
 type Orderbook struct {
-	Asks []*Limit
-	Bids []*Limit
+	asks []*Limit
+	bids []*Limit
 
 	AskLimits map[float64]*Limit
 	BidLimits map[float64]*Limit
@@ -102,8 +161,8 @@ type Orderbook struct {
 
 func NewOrderbook() *Orderbook {
 	return &Orderbook{
-		Asks:      []*Limit{},
-		Bids:      []*Limit{},
+		asks:      []*Limit{},
+		bids:      []*Limit{},
 		AskLimits: make(map[float64]*Limit),
 		BidLimits: make(map[float64]*Limit),
 	}
@@ -115,22 +174,52 @@ Asks: %+v,
 Bids: %+v, 
 Ask Limit: %+v,
 Bid Limit: %+v
-]`, ob.Asks, ob.Bids, ob.AskLimits, ob.BidLimits)
+]`, ob.asks, ob.bids, ob.AskLimits, ob.BidLimits)
 }
 
-func (ob *Orderbook) PlaceOrder(price float64, o *Order) []Match {
-	// 1. Try to match the orders
-	// matching logic
+func (ob *Orderbook) PlaceMarketOrder(o *Order) []Match {
+	matches := []Match{}
 
-	// 2. Add the rest of the order to the book
-	if o.Size > 0 {
-		ob.add(price, o)
+	if o.Bid {
+		if o.Size > ob.AskTotalVolume() {
+			panic(
+				fmt.Errorf(
+					"not enough volume [size: %.2f] for market order [size: %.2f] sitting in the books.",
+					ob.AskTotalVolume(),
+					o.Size,
+				),
+			)
+		}
+		for _, limit := range ob.Asks() {
+			limitMatches := limit.Fill(o)
+			matches = append(matches, limitMatches...)
+			if len(limit.Orders) == 0 {
+				ob.clearLimit(true, limit)
+			}
+		}
+	} else {
+		if o.Size > ob.BidTotalVolume() {
+			panic(
+				fmt.Errorf(
+					"not enough volume [size: %.2f] for market order [size: %.2f] sitting in the books.",
+					ob.BidTotalVolume(),
+					o.Size,
+				),
+			)
+		}
+		for _, limit := range ob.Bids() {
+			limitMatches := limit.Fill(o)
+			matches = append(matches, limitMatches...)
+			if len(limit.Orders) == 0 {
+				ob.clearLimit(true, limit)
+			}
+		}
 	}
 
-	return []Match{}
+	return matches
 }
 
-func (ob *Orderbook) add(price float64, o *Order) {
+func (ob *Orderbook) PlaceLimitOrder(price float64, o *Order) {
 	var limit *Limit
 
 	if o.Bid {
@@ -142,13 +231,65 @@ func (ob *Orderbook) add(price float64, o *Order) {
 	if limit == nil {
 		limit = NewLimit(price)
 		if o.Bid {
-			ob.Bids = append(ob.Bids, limit)
+			ob.bids = append(ob.bids, limit)
 			ob.BidLimits[price] = limit
 		} else {
-			ob.Asks = append(ob.Asks, limit)
+			ob.asks = append(ob.asks, limit)
 			ob.AskLimits[price] = limit
 		}
 	}
 
 	limit.AddOrder(o)
+}
+
+func (ob *Orderbook) CancelOrder(o *Order) {
+	limit := o.Limit
+	limit.DeleteOrder(o)
+}
+
+func (ob *Orderbook) Asks() []*Limit {
+	sort.Sort(ByBestAsk{ob.asks})
+	return ob.asks
+}
+
+func (ob *Orderbook) Bids() []*Limit {
+	sort.Sort(ByBestBid{ob.bids})
+	return ob.bids
+}
+
+func (ob *Orderbook) BidTotalVolume() float64 {
+	totalVol := 0.0
+	for _, bid := range ob.bids {
+		totalVol += bid.TotalVolume
+	}
+	return totalVol
+}
+
+func (ob *Orderbook) AskTotalVolume() float64 {
+	totalVol := 0.0
+	for _, ask := range ob.asks {
+		totalVol += ask.TotalVolume
+	}
+	return totalVol
+}
+
+func (ob *Orderbook) clearLimit(bid bool, l *Limit) {
+	if bid {
+		delete(ob.BidLimits, l.Price)
+		for i := 0; i < len(ob.bids); i++ {
+			if ob.bids[i] == l {
+				ob.bids[i] = ob.bids[len(ob.bids)-1]
+				ob.bids = ob.bids[:len(ob.bids)-1]
+			}
+		}
+	} else {
+		delete(ob.AskLimits, l.Price)
+		for i := 0; i < len(ob.asks); i++ {
+			if ob.asks[i] == l {
+				ob.asks[i] = ob.asks[len(ob.asks)-1]
+				ob.asks = ob.asks[:len(ob.asks)-1]
+			}
+		}
+
+	}
 }
